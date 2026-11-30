@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fret &amp; Ink — Issue 001 Cover Reveal</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #000;
+    min-height: 100vh;
+    font-family: Arial, Helvetica, sans-serif;
+  }
+  body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    padding: 16px 0 28px;
+    box-sizing: border-box;
+  }
+  /* 9:16 stage: as large as fits in the viewport, both canvases stacked. */
+  .stage {
+    position: relative;
+    width: min(100vw, 56.25vh);
+    aspect-ratio: 9 / 16;
+    background: #000;
+    line-height: 0;
+  }
+  .stage canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  /* The turbulence filter roughens ONLY the paint layer. The cover canvas
+     below it is never filtered. */
+  #paintCanvas {
+    filter: url(#paintRough);
+  }
+  #replay {
+    appearance: none;
+    background: #000;
+    color: #FF0175;
+    border: 2px solid #FF0175;
+    border-radius: 999px;
+    padding: 10px 28px;
+    font-size: 17px;
+    font-weight: bold;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    cursor: pointer;
+  }
+  #replay:active { background: #FF0175; color: #000; }
+  .caption {
+    color: #888;
+    font-size: 13px;
+    letter-spacing: 0.04em;
+    text-align: center;
+    padding: 0 16px;
+  }
+  .caption b { color: #FF0175; font-weight: bold; }
+</style>
+</head>
+<body>
+
+<!-- SVG turbulence filter: displaces ONLY the paint layer's pixels. Fixed
+     seed, so the displacement field is a static spatial field (the rough edge
+     does not shimmer or flicker as the paint grows). -->
+<svg width="0" height="0" aria-hidden="true" style="position:absolute">
+  <defs>
+    <filter id="paintRough" x="-5%" y="-5%" width="110%" height="110%"
+            color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.012 0.018"
+                    numOctaves="3" seed="7" result="n"/>
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="10"
+                         xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </defs>
+</svg>
+
+<div class="stage">
+  <canvas id="revealCanvas" width="1080" height="1920"></canvas>
+  <canvas id="paintCanvas" width="1080" height="1920"></canvas>
+</div>
+<button id="replay" type="button">Replay</button>
+<div class="caption"><b>Fret &amp; Ink</b> — Issue 001 cover reveal. Paint bleed.</div>
+
+<script>
+"use strict";
+/* Fret & Ink — Issue 001 cover reveal: paint bleed (web animation).
+   Hot pink paint bleeds in and reveals the red Bailey cover. The cover is
+   revealed ONLY through the paint (a mask) — never by a crossfade or an
+   opacity fade. Very slow: ~10s bleed, then the clean cover holds.
+   Backing store 1080x1920; time-based timeline so the pace is the same on
+   any display. */
+
+var W = 1080, H = 1920;
+var BLEED = 10.0;            // seconds of paint bleed
+var PINK = "#FF0175";        // Fret and Ink signature hot pink
+var MASK_INSET = 6;          // mask extends this far into the rim band, so the
+                             // displaced (filtered) rim can never leave a black
+                             // gap between itself and the revealed cover.
+
+var revealCanvas = document.getElementById("revealCanvas");
+var paintCanvas = document.getElementById("paintCanvas");
+var revealCtx = revealCanvas.getContext("2d");
+var paintCtx = paintCanvas.getContext("2d");
+
+// Offscreen: cover (fit to width, centered on black), mask, reveal temp.
+var coverCanvas = document.createElement("canvas");
+coverCanvas.width = W; coverCanvas.height = H;
+var maskCanvas = document.createElement("canvas");
+maskCanvas.width = W; maskCanvas.height = H;
+var maskCtx = maskCanvas.getContext("2d");
+var revealTmp = document.createElement("canvas");
+revealTmp.width = W; revealTmp.height = H;
+var revealTmpCtx = revealTmp.getContext("2d");
+
+/* ---- seeded PRNG (mulberry32) ---- */
+function mulberry32(seed) {
+  var a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    var t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function makeRng(seed) {
+  var r = mulberry32(seed);
+  return {
+    uniform: function (a, b) { return a + (b - a) * r(); },
+    rand: function () { return r(); },
+    int: function (lo, hi) { return lo + Math.floor(r() * (hi - lo)); }
+  };
+}
+var rng = makeRng(41);    // layout (positions, sizes, births) — mirrors v5 seed 41
+var rng42 = makeRng(42);  // mess params only (outline/rim phases, stretch, drips)
+
+function smoothstep(t) {
+  t = Math.min(Math.max(t, 0), 1);
+  return t * t * (3 - 2 * t);
+}
+
+/* ---- splat geometry (mirrors build_paint_bleed_v5.py) ---- */
+function outlineRadii(baseR, ph, nAng) {
+  var angs = [], radii = [];
+  for (var i = 0; i < nAng; i++) {
+    var a = (i / nAng) * 2 * Math.PI;
+    var f = 1
+      + 0.18 * Math.sin(2 * a + ph[0])
+      + 0.14 * Math.sin(3 * a + ph[1])
+      + 0.10 * Math.sin(5 * a + ph[2])
+      + 0.08 * Math.sin(7 * a + ph[3])
+      + 0.06 * Math.sin(9 * a + ph[4])
+      + 0.04 * Math.sin(13 * a + ph[5]);
+    f = Math.min(Math.max(f, 0.40), 1.80);
+    angs.push(a);
+    radii.push(baseR * f);
+  }
+  return { angs: angs, radii: radii };
+}
+function rimWidths(ph, nAng) {
+  // Geometric rim 12-26px (avg ~18). The mask eats MASK_INSET px of it, so
+  // the VISIBLE rim is ~6-20px (avg ~12), matching v5.
+  var w = [];
+  for (var i = 0; i < nAng; i++) {
+    var a = (i / nAng) * 2 * Math.PI;
+    var v = 18
+      + 4 * Math.sin(2 * a + ph[0])
+      + 3 * Math.sin(5 * a + ph[1])
+      + 1.5 * Math.sin(9 * a + ph[2]);
+    w.push(Math.min(Math.max(v, 12), 26));
+  }
+  return w;
+}
+function polyPoints(cx, cy, radii, angs, sx, sy, scale) {
+  var pts = [];
+  for (var i = 0; i < angs.length; i++) {
+    var rr = radii[i] * scale;
+    pts.push([cx + rr * Math.cos(angs[i]) * sx, cy + rr * Math.sin(angs[i]) * sy]);
+  }
+  return pts;
+}
+function tracePath(ctx, pts) {
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  for (var i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+  ctx.closePath();
+}
+
+/* ---- splat generation ---- */
+// Large splats: FIXED positions (same as v5) spread to cover the frame
+// including corners. [x, y, R, birthSec, durSec]
+var largeDefs = [
+  [200, 220, 680, 0.000, 7.5],
+  [880, 220, 680, 0.667, 7.5],
+  [540, 700, 620, 1.333, 7.5],
+  [170, 1050, 620, 2.000, 7.5],
+  [910, 1050, 620, 2.667, 7.5],
+  [540, 1400, 620, 3.333, 7.5],
+  [200, 1700, 680, 4.000, 7.5],
+  [880, 1700, 680, 4.667, 7.5]
+];
+function baseSplat(x, y, r, birth, dur) {
+  return {
+    x: x, y: y, r: r, birth: birth, dur: dur,
+    ph3: [rng.uniform(0, 2 * Math.PI), rng.uniform(0, 2 * Math.PI), rng.uniform(0, 2 * Math.PI)]
+  };
+}
+var large = largeDefs.map(function (d) { return baseSplat(d[0], d[1], d[2], d[3], d[4]); });
+
+// Medium: 16, mostly clustered around a random large splat.
+var medium = [];
+for (var i = 0; i < 16; i++) {
+  var x, y;
+  if (rng.rand() < 0.75) {
+    var L = large[rng.int(0, large.length)];
+    var ang = rng.uniform(0, 2 * Math.PI);
+    var d = rng.uniform(L.r * 0.6, L.r * 2.2);
+    x = L.x + d * Math.cos(ang); y = L.y + d * Math.sin(ang);
+  } else {
+    x = rng.uniform(80, 1000); y = rng.uniform(120, 1800);
+  }
+  medium.push(baseSplat(x, y, rng.uniform(30, 70), rng.uniform(0.833, 6.0), 5.0));
+}
+
+// Small droplets: 55 + 35 extra, clustered around large/medium anchors.
+var anchors = large.concat(medium);
+var small = [];
+function makeSmall(birthLo, birthHi) {
+  var A = anchors[rng.int(0, anchors.length)];
+  var ang = rng.uniform(0, 2 * Math.PI);
+  var d = rng.uniform(A.r * 0.5, A.r * 2.0 + 60);
+  return baseSplat(A.x + d * Math.cos(ang), A.y + d * Math.sin(ang),
+                   rng.uniform(4, 15), rng.uniform(birthLo, birthHi), 3.333);
+}
+for (var i = 0; i < 55; i++) small.push(makeSmall(1.667, 8.5));
+for (var i = 0; i < 35; i++) small.push(makeSmall(1.667, 8.5));
+
+// Speckles: 90 + 70 extra, solid dots that pop in at birth.
+var speckles = [];
+function makeSpeckle(birthHi) {
+  var x, y;
+  if (rng.rand() < 0.7) {
+    var A = anchors[rng.int(0, anchors.length)];
+    var ang = rng.uniform(0, 2 * Math.PI);
+    var d = rng.uniform(A.r * 0.5, A.r * 2.0 + 90);
+    x = A.x + d * Math.cos(ang); y = A.y + d * Math.sin(ang);
+  } else {
+    x = rng.uniform(40, 1040); y = rng.uniform(60, 1860);
+  }
+  return { x: x, y: y, r: rng.uniform(1, 2.5), birth: rng.uniform(0, birthHi) };
+}
+for (var i = 0; i < 90; i++) speckles.push(makeSpeckle(8.5));
+for (var i = 0; i < 70; i++) speckles.push(makeSpeckle(8.533));
+
+// Splash marks: 25 thin dashes.
+var splashes = [];
+for (var i = 0; i < 25; i++) {
+  var x = rng.uniform(30, 1050), y = rng.uniform(50, 1870);
+  var ang = rng.uniform(0, 2 * Math.PI), ln = rng.uniform(8, 25);
+  splashes.push({ x: x, y: y, dx: ln * Math.cos(ang), dy: ln * Math.sin(ang),
+                  w: rng.int(2, 5), birth: rng.uniform(0, 8.533) });
+}
+
+/* ---- v5 mess params (rng42 only; layout untouched) ---- */
+function prep(items, nAng, withDrips) {
+  return items.map(function (s) {
+    var ph6 = s.ph3.concat([rng42.uniform(0, 2 * Math.PI), rng42.uniform(0, 2 * Math.PI), rng42.uniform(0, 2 * Math.PI)]);
+    var rimPh = [rng42.uniform(0, 2 * Math.PI), rng42.uniform(0, 2 * Math.PI), rng42.uniform(0, 2 * Math.PI)];
+    var sx = rng42.uniform(0.90, 1.25), sy = rng42.uniform(0.85, 1.15);
+    var drips = [];
+    if (withDrips) {
+      var n = rng42.int(1, 4);
+      for (var k = 0; k < n; k++) {
+        drips.push({ idx: rng42.int(8, 25), w: rng42.uniform(6, 15), len: rng42.uniform(30, 120) });
+      }
+    }
+    var o = outlineRadii(s.r, ph6, nAng);
+    return {
+      x: s.x, y: s.y, birth: s.birth, dur: s.dur,
+      angs: o.angs, radii: o.radii, rim: rimWidths(rimPh, nAng),
+      sx: sx, sy: sy, drips: drips, nAng: nAng
+    };
+  });
+}
+var prepLarge = prep(large, 64, true);
+var prepMedium = prep(medium, 36, false);
+var prepSmall = prep(small, 24, false);
+var prepAll = prepLarge.concat(prepMedium, prepSmall);
+
+/* ---- per-splat draw helpers ---- */
+function growth(p, t) { return smoothstep((t - p.birth) / p.dur); }
+
+function outerPts(p, g) {
+  return polyPoints(p.x, p.y, p.radii, p.angs, p.sx, p.sy, g);
+}
+// Rim inner edge: outer radius minus rim width (paint punch boundary).
+function rimInnerPts(p, g) {
+  var rr = [];
+  for (var i = 0; i < p.radii.length; i++) {
+    rr.push(Math.max(0, p.radii[i] * g - p.rim[i]));
+  }
+  if (Math.max.apply(null, rr) <= 0) return null;
+  return polyPoints(p.x, p.y, rr, p.angs, p.sx, p.sy, 1);
+}
+// Mask edge: extends MASK_INSET px into the rim band so the displaced rim
+// can never leave a black gap between itself and the revealed cover.
+function maskPts(p, g) {
+  var rr = [], opened = false;
+  for (var i = 0; i < p.radii.length; i++) {
+    if (p.radii[i] * g - p.rim[i] > 0) opened = true;
+    rr.push(Math.max(0, p.radii[i] * g - p.rim[i] + MASK_INSET));
+  }
+  if (!opened) return null;
+  return polyPoints(p.x, p.y, rr, p.angs, p.sx, p.sy, 1);
+}
+
+function drawSplatPaint(p, t) {
+  var g = growth(p, t);
+  if (g <= 0) return;
+  tracePath(paintCtx, outerPts(p, g));
+  paintCtx.fill();
+  // Drips: paint only, hanging off the bottom edge, growing with the splat.
+  if (p.drips.length && g > 0.05) {
+    var dl = smoothstep(Math.min(g * 2, 1));
+    for (var k = 0; k < p.drips.length; k++) {
+      var dr = p.drips[k];
+      var th = p.angs[dr.idx];
+      var er = p.radii[dr.idx] * g;
+      var ex = p.x + er * Math.cos(th) * p.sx;
+      var ey = p.y + er * Math.sin(th) * p.sy;
+      var L = dr.len * dl;
+      if (L > 2) {
+        paintCtx.beginPath();
+        paintCtx.moveTo(ex, ey);
+        paintCtx.lineTo(ex, ey + L);
+        paintCtx.lineWidth = dr.w;
+        paintCtx.stroke();
+        var rr = dr.w / 2;
+        paintCtx.beginPath();
+        paintCtx.arc(ex, ey + L, rr, 0, 2 * Math.PI);
+        paintCtx.fill();
+      }
+    }
+  }
+}
+function punchInner(ctx, t) {
+  for (var i = 0; i < prepAll.length; i++) {
+    var p = prepAll[i];
+    var g = growth(p, t);
+    if (g <= 0) continue;
+    var pts = rimInnerPts(p, g);
+    if (pts) { tracePath(ctx, pts); ctx.fill(); }
+  }
+}
+function drawMask(t) {
+  for (var i = 0; i < prepAll.length; i++) {
+    var p = prepAll[i];
+    var g = growth(p, t);
+    if (g <= 0) continue;
+    var pts = maskPts(p, g);
+    if (pts) { tracePath(maskCtx, pts); maskCtx.fill(); }
+  }
+}
+
+/* ---- frame render ---- */
+function renderFrame(t) {
+  var hold = t >= BLEED;
+  var tt = Math.min(t, BLEED);
+
+  // Mask: transparent, then white reveal regions. (destination-in below
+  // keeps the cover only where the mask is OPAQUE, so the mask must be
+  // transparent — not opaque black — outside the reveal regions.)
+  maskCtx.clearRect(0, 0, W, H);
+  maskCtx.fillStyle = "#fff";
+  if (hold) {
+    maskCtx.fillRect(0, 0, W, H);
+  } else {
+    drawMask(tt);
+  }
+
+  // Reveal: cover through the mask. The cover is NEVER filtered.
+  revealTmpCtx.clearRect(0, 0, W, H);
+  revealTmpCtx.drawImage(coverCanvas, 0, 0);
+  revealTmpCtx.globalCompositeOperation = "destination-in";
+  revealTmpCtx.drawImage(maskCanvas, 0, 0);
+  revealTmpCtx.globalCompositeOperation = "source-over";
+  revealCtx.fillStyle = "#000";
+  revealCtx.fillRect(0, 0, W, H);
+  revealCtx.drawImage(revealTmp, 0, 0);
+
+  // Paint layer: outer blobs, punch out the reveal windows (leaving the rim),
+  // then drips / droplets / speckles / splashes, then punch again so no paint
+  // sits inside a revealed region. The SVG filter on the element roughens
+  // these edges in the browser; the cover below is untouched.
+  paintCtx.clearRect(0, 0, W, H);
+  if (!hold) {
+    paintCtx.fillStyle = PINK;
+    paintCtx.strokeStyle = PINK;
+    paintCtx.lineCap = "round";
+    for (var i = 0; i < prepAll.length; i++) drawSplatPaint(prepAll[i], tt);
+    paintCtx.globalCompositeOperation = "destination-out";
+    punchInner(paintCtx, tt);
+    paintCtx.globalCompositeOperation = "source-over";
+    for (var j = 0; j < speckles.length; j++) {
+      var sp = speckles[j];
+      if (tt >= sp.birth) {
+        paintCtx.beginPath();
+        paintCtx.arc(sp.x, sp.y, sp.r, 0, 2 * Math.PI);
+        paintCtx.fill();
+      }
+    }
+    for (var k = 0; k < splashes.length; k++) {
+      var sh = splashes[k];
+      if (tt >= sh.birth) {
+        paintCtx.beginPath();
+        paintCtx.moveTo(sh.x, sh.y);
+        paintCtx.lineTo(sh.x + sh.dx, sh.y + sh.dy);
+        paintCtx.lineWidth = sh.w;
+        paintCtx.stroke();
+      }
+    }
+    paintCtx.globalCompositeOperation = "destination-out";
+    punchInner(paintCtx, tt);
+    paintCtx.globalCompositeOperation = "source-over";
+  }
+}
+
+/* ---- animation loop (time-based) ---- */
+var startTime = null;
+var debugTime = null; // ?t=SECONDS: render one frozen frame (for testing)
+var lastT = 0;
+
+function tick(now) {
+  if (startTime === null) startTime = now;
+  var t = (now - startTime) / 1000;
+  lastT = t;
+  renderFrame(t);
+  requestAnimationFrame(tick);
+}
+
+function start() {
+  startTime = null;
+  if (debugTime === null) requestAnimationFrame(tick);
+}
+
+document.getElementById("replay").addEventListener("click", function () {
+  startTime = null;
+  if (debugTime !== null) { debugTime = null; }
+  requestAnimationFrame(tick);
+});
+
+/* ---- debug hooks (used by the deploy verification, not by the page) ---- */
+window.__animState = function () {
+  return { t: lastT, bleedDone: lastT >= BLEED };
+};
+window.__coverageCheck = function () {
+  // Uncovered pixels in the reveal mask at the current frame.
+  var d = maskCtx.getImageData(0, 0, W, H).data;
+  var uncovered = 0;
+  for (var i = 0; i < d.length; i += 4) {
+    if (d[i] < 255) uncovered++;
+  }
+  return { uncovered: uncovered, total: W * H };
+};
+window.__paintPixels = function () {
+  // Non-transparent pixels left on the paint layer.
+  var d = paintCtx.getImageData(0, 0, W, H).data;
+  var n = 0;
+  for (var i = 0; i < d.length; i += 4) {
+    if (d[i + 3] > 0) n++;
+  }
+  return { paintPixels: n };
+};
+
+/* ---- boot: load the cover, then autoplay ---- */
+var coverImg = new Image();
+coverImg.onload = function () {
+  var cc = coverCanvas.getContext("2d");
+  cc.fillStyle = "#000";
+  cc.fillRect(0, 0, W, H);
+  var ch = Math.round(W * coverImg.naturalHeight / coverImg.naturalWidth);
+  cc.drawImage(coverImg, 0, Math.round((H - ch) / 2), W, ch);
+  var m = /[?&]t=([0-9.]+)/.exec(location.search);
+  if (m) {
+    debugTime = parseFloat(m[1]);
+    renderFrame(debugTime);
+    lastT = debugTime;
+  } else {
+    start();
+  }
+};
+coverImg.onerror = function () {
+  var cc = coverCanvas.getContext("2d");
+  cc.fillStyle = "#000";
+  cc.fillRect(0, 0, W, H);
+  start();
+};
+coverImg.src = "cover.jpg";
+</script>
+</body>
+</html>
